@@ -163,6 +163,56 @@ def normalize_person_name(name):
     return s
 
 
+# Tokens that tell the members of a series apart. Roman numerals stop at XXXIX
+# because C, D, L and M double as initials ("DC" and "XL" are abbreviations).
+_ROMAN_NUMERAL_RE = re.compile(r"x{0,3}(?:ix|iv|v?i{0,3})")
+# Digits joined by "/" or "-" form one token, so "3/4/2005" and "4/3/2005" differ.
+_NAME_TOKEN_RE = re.compile(r"\d+(?:[/-]\d+)+|[^\W_]+")
+# Case names write "v.", "vs." or "versus"; all three read as the token "v".
+_VERSUS_WORDS = frozenset({"vs", "versus"})
+_ORDINAL_WORDS = frozenset({
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+    "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth",
+    "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+    "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth",
+    "eightieth", "ninetieth", "hundredth",
+})
+_GENERATIONAL_WORDS = frozenset({"jr", "sr", "junior", "senior"})
+
+
+def _distinguishing_tokens(name):
+    """Return the sorted numbers, Roman numerals, ordinals and Jr/Sr markers in a name."""
+    found = []
+    for token in _NAME_TOKEN_RE.findall(name.casefold()):
+        if token in _VERSUS_WORDS:
+            token = "v"
+        parts = re.split(r"[/-]", token)
+        if all(part.isdigit() for part in parts):
+            # "08" and "8" are one number; "08/30/1994" and "8-30-1994" one date.
+            found.append("/".join(part.lstrip("0") or "0" for part in parts))
+        elif (
+            any(char.isdigit() for char in token)
+            or token in _ORDINAL_WORDS
+            or token in _GENERATIONAL_WORDS
+            or _ROMAN_NUMERAL_RE.fullmatch(token)
+        ):
+            found.append(token)
+    return sorted(found)
+
+
+def distinguishing_tokens_differ(name_a, name_b):
+    """Return True when two names disagree on a number, year, Roman numeral, ordinal or Jr/Sr.
+
+    A fuzzy score cannot make this distinction: token_sort_ratio scores
+    "valar global fund ii" against "valar global fund iii" at 97.6. Callers
+    reject a fuzzy candidate when this returns True. Names that differ only in
+    punctuation or spacing ("Hawai'i"/"Hawaii", "A-1"/"A1") never disagree.
+    """
+    if re.sub(r"[\W_]", "", name_a.casefold()) == re.sub(r"[\W_]", "", name_b.casefold()):
+        return False
+    return _distinguishing_tokens(name_a) != _distinguishing_tokens(name_b)
+
+
 def classify_confidence(score):
     """Classify a fuzzy match score into confidence tiers."""
     if score >= 97:
@@ -182,8 +232,10 @@ def classify_confidence(score):
 
 EntityResolution = namedtuple("EntityResolution", ["entity_id", "action", "matched_name", "score"])
 
-# Auto-match confidence. 97 == the "confirmed" tier in classify_confidence();
-# Sr/II father-son pairs score ~91 on token_sort_ratio and therefore stay distinct.
+# Auto-match confidence. 97 == the "confirmed" tier in classify_confidence().
+# The score alone does not keep series members apart: names that differ by one
+# numeral, year, ordinal or Jr/Sr score above 97 once they are long enough, so
+# fuzzy matches must also pass distinguishing_tokens_differ().
 DEFAULT_MATCH_THRESHOLD = 97
 
 # Entity types denoting a natural person.
@@ -411,10 +463,13 @@ def _best_fuzzy_match(db, norm, entity_type, jurisdiction, threshold, ein=None):
         norm_names.append(cn)
     if not norm_names:
         return None
-    # Pull several so a guard-failing top hit doesn't mask a valid lower one.
-    for _cand_norm, score, idx in process.extract(
-        norm, norm_names, scorer=fuzz.token_sort_ratio, limit=5, score_cutoff=threshold
+    # Walk every hit over the threshold, best first, so guard-failing hits (such
+    # as the other members of a numbered fund family) never mask a valid one.
+    for cand_norm, score, idx in process.extract(
+        norm, norm_names, scorer=fuzz.token_sort_ratio, limit=None, score_cutoff=threshold
     ):
+        if distinguishing_tokens_differ(norm, cand_norm):
+            continue
         row = candidates[idx]
         if not _identity_compatible(row, entity_type=entity_type, jurisdiction=jurisdiction, ein=ein):
             continue
@@ -474,7 +529,9 @@ def resolve_or_create_entity(
       1. alias  — name_aliases maps this name to a known entity_id (use_aliases)
       2. exact  — an existing row has this exact name (jurisdiction-compatible)
       3. fuzzy  — an existing row's normalized name matches at >= threshold
-                  (token_sort_ratio), subject to jurisdiction + person/org guards
+                  (token_sort_ratio), subject to jurisdiction + person/org guards;
+                  both names must carry the same numbers, years, Roman numerals,
+                  ordinals and Jr/Sr markers
       4. suppress — an unknown ``auto:finding`` target is an analytical label
       5. create — otherwise INSERT a new row
 
