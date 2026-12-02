@@ -174,12 +174,21 @@ ADDED_COLUMNS = {
 }
 
 
+def _add_column(db, table, name, sql_type):
+    """Add a column; another process adding it first is not an error."""
+    try:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc):
+            raise
+
+
 def _add_missing_columns(db):
     for table, columns in ADDED_COLUMNS.items():
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         for name, sql_type in columns:
             if name not in existing:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+                _add_column(db, table, name, sql_type)
 
 
 def _get_db(db_path=None):
@@ -962,6 +971,7 @@ def cmd_ingest_all(args):
     profile_id = _resolve_profile_id()
     success = 0
     errors = []
+    slugs_with_warnings = 0
     for i, slug in enumerate(to_ingest):
         try:
             info, entries, documents = fetch_appointee(slug)
@@ -972,6 +982,8 @@ def cmd_ingest_all(args):
 
             result = _ingest_one(slug, info, entries, documents, profile_id=profile_id)
             _warn_ingest_problems(slug, result)
+            if result["unknown_value_categories"] or result["metadata_conflicts"]:
+                slugs_with_warnings += 1
             name = info.get("name", slug)
             success += 1
             if (i + 1) % 50 == 0 or i == 0:
@@ -981,6 +993,9 @@ def cmd_ingest_all(args):
             print(f"  [{i+1}/{len(to_ingest)}] {slug}: ERROR - {e}")
 
     print(f"\nDone: {success} ingested, {skipped} skipped, {len(errors)} errors")
+    if slugs_with_warnings:
+        print(f"WARNING: {slugs_with_warnings} appointee(s) had unknown value codes or amount "
+              "conflicts; see the warnings above and check VALUE_CATEGORIES")
     if errors:
         print("Errors:")
         for slug, err in errors[:20]:

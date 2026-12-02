@@ -1,7 +1,7 @@
 """Repairing a pre-fix ProPublica import gives the bands a fresh import stores.
 
 Legacy rows are written the way tools/ingest_propublica_disclosures.py wrote
-them before commit 2dfcfe85 (its value table is copied below from that
+them before the 2026-12-02 fix (its value table is copied below from that
 version), from the real ProPublica responses in tests/fixtures/propublica_disclosures/.
 """
 
@@ -197,3 +197,30 @@ def test_apply_without_backup_is_refused(legacy_db):
         repair.main(["--db", str(legacy_db), "--apply"])
 
     assert _legacy_rows(legacy_db) == before
+
+
+def test_apply_without_a_corrections_table_is_refused(legacy_db, tmp_path):
+    db = sqlite3.connect(legacy_db)
+    db.execute("DROP TABLE corrections")
+    db.commit()
+    db.close()
+    before = _legacy_rows(legacy_db)
+    backup = tmp_path / "backup.db"
+
+    with pytest.raises(SystemExit):
+        repair.main(["--db", str(legacy_db), "--apply", "--backup", str(backup)])
+
+    assert _legacy_rows(legacy_db) == before
+    assert not backup.exists()
+
+
+def test_apply_refuses_to_overwrite_an_existing_backup(legacy_db, tmp_path):
+    backup = tmp_path / "backup.db"
+    backup.write_bytes(b"earlier backup")
+    before = _legacy_rows(legacy_db)
+
+    with pytest.raises(SystemExit):
+        repair.main(["--db", str(legacy_db), "--apply", "--backup", str(backup)])
+
+    assert _legacy_rows(legacy_db) == before
+    assert backup.read_bytes() == b"earlier backup"

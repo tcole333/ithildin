@@ -286,3 +286,14 @@ def test_existing_database_gains_new_columns_and_keeps_other_rows(db_path):
     assert {"value_category_id", "value_label", "oge_part", "doc_id", "metadata", "endnote"} <= asset_columns
     assert earlier == [("Earlier holding", 15001, 50000, None)]
     assert _asset(db_path, "mccord-antoine", "401k", line_no="5.1")["value_label"] == "$50,001 - $100,000"
+
+
+def test_column_another_process_added_first_is_not_an_error(db_path):
+    importer._get_db(db_path).close()
+    db = sqlite3.connect(db_path)
+
+    importer._add_column(db, "disclosure_assets", "value_label", "TEXT")
+
+    columns = [row[1] for row in db.execute("PRAGMA table_info(disclosure_assets)")]
+    db.close()
+    assert columns.count("value_label") == 1

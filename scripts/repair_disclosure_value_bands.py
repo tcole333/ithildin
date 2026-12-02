@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Re-decode disclosure_assets value bands written by the pre-fix ProPublica importer.
 
-Until commit 2dfcfe85, tools/ingest_propublica_disclosures.py decoded ProPublica's
+Before the 2026-12-02 fix, tools/ingest_propublica_disclosures.py decoded ProPublica's
 value_category_id codes with a table that assumed the codes were in band order.
 Every code it knew was still stored as its own (value_low, value_high) pair, so
 the code, and the band the filing shows, can be recovered exactly from the
@@ -9,11 +9,12 @@ stored pair. Rows whose code the old table lacked (13, 14, unknown) were stored
 without a band; they cannot be recovered here and need a re-ingest.
 
 The default dry run opens the database read-only and reports what would change.
---apply requires --backup PATH. It copies the database there first, then in one
-transaction updates every legacy row, fills value_category_id and value_label,
-and logs each changed column in `corrections`. Rows that already carry a
-value_category_id (fresh imports or an earlier repair) are never touched, so a
-second run changes nothing.
+--apply requires --backup PATH and a `corrections` table. It copies the database
+to the backup path first, before taking the write lock, so other writers wait
+only for the update itself. Then, in one transaction, it re-plans, updates every
+legacy row, fills value_category_id and value_label, and logs each changed column
+in `corrections`. Rows that already carry a value_category_id (fresh imports or
+an earlier repair) are never touched, so a second run changes nothing.
 
 Usage:
     uv run python scripts/repair_disclosure_value_bands.py [--db PATH] [--json]
@@ -27,6 +28,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -56,11 +58,7 @@ LEGACY_STORED_BANDS = {
 }
 LEGACY_BAND_OF = {code: band for band, code in LEGACY_STORED_BANDS.items()}
 
-REASON = (
-    "ProPublica value_category_id {code} was decoded with the pre-fix importer table "
-    "(ids assumed in band order); the filing's band is {label}. Fixed in "
-    "tools/ingest_propublica_disclosures.py, repaired by scripts/repair_disclosure_value_bands.py."
-)
+REASON = "ProPublica value_category_id {code} mis-decoded by the pre-fix importer; filing band: {label}"
 
 
 def _band_text(low, high):
@@ -122,13 +120,17 @@ def plan_repair(db):
     return changes, summary
 
 
+def _has_table(db, name):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
 
 def apply_repair(db, changes, corrected_by):
     """Update legacy rows and log changed columns, all in the caller's transaction."""
+    if not _has_table(db, "corrections"):
+        raise RuntimeError("no corrections table: refusing to repair without an audit trail")
     _add_missing_columns(db)
-    has_corrections = "corrections" in {
-        row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
     updated = 0
     for asset_id, old_low, old_high, code, band in changes:
         cursor = db.execute(
@@ -140,8 +142,6 @@ def apply_repair(db, changes, corrected_by):
         if cursor.rowcount != 1:
             raise RuntimeError(f"disclosure_assets row {asset_id} changed since planning; nothing applied")
         updated += 1
-        if not has_corrections:
-            continue
         reason = REASON.format(code=code, label=band.label or "no value")
         for field, old, new in (("value_low", old_low, band.low), ("value_high", old_high, band.high)):
             if old == new:
@@ -181,9 +181,13 @@ def main(argv=None):
 
     db = sqlite3.connect(str(args.db), isolation_level=None)
     db.execute("PRAGMA busy_timeout=5000")
+    if not _has_table(db, "corrections"):
+        db.close()
+        parser.error("the database has no corrections table; refusing to repair without an audit trail")
+    _copy_database(args.db, args.backup)
+    locked_at = time.monotonic()
     db.execute("BEGIN IMMEDIATE")  # no other writer from here until COMMIT
     try:
-        _copy_database(args.db, args.backup)
         changes, summary = plan_repair(db)
         summary["rows_updated"] = apply_repair(
             db, changes, os.environ.get("ITHILDIN_AGENT_RUN_ID") or "repair_disclosure_value_bands"
@@ -194,6 +198,7 @@ def main(argv=None):
         raise
     finally:
         db.close()
+    summary["write_lock_seconds"] = round(time.monotonic() - locked_at, 2)
     summary["backup"] = str(args.backup)
     _print(summary, args.json, applied=True)
     return 0
@@ -224,7 +229,8 @@ def _print(summary, as_json, *, applied):
     if summary["unrecognized_bands"]:
         print(f"  Not recognised (left untouched): {summary['unrecognized_bands']}")
     if applied:
-        print(f"Backup written to {summary['backup']}")
+        print(f"Backup written to {summary['backup']}; write lock held "
+              f"{summary['write_lock_seconds']} s")
 
 
 if __name__ == "__main__":
