@@ -18,6 +18,8 @@ Usage:
 import argparse
 import hashlib
 import json
+import os
+import re
 import sqlite3
 import sys
 import time
@@ -25,6 +27,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from tools.output_util import add_output_args, write_output
@@ -32,7 +35,7 @@ except ImportError:
     from output_util import add_output_args, write_output
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = PROJECT_ROOT / "investigation.db"
+DB_PATH = Path(os.environ.get("ITHILDIN_DB_PATH", PROJECT_ROOT / "investigation.db"))
 CACHE_DIR = Path("/tmp/propublica-cache")
 
 BASE_URL = "https://projects.propublica.org/trump-team-financial-disclosures"
@@ -152,9 +155,45 @@ def _log(query, count):
 
 # --- Database Schema ---
 
-def _get_db():
-    """Get investigation.db connection with financial_disclosures schema."""
-    db = sqlite3.connect(str(DB_PATH))
+# Columns added after the first schema. Existing databases gain them in place
+# (ALTER TABLE ... ADD COLUMN) so older rows are kept; rows imported before the
+# columns existed hold NULL in them.
+ADDED_COLUMNS = {
+    "disclosure_assets": (
+        ("value_category_id", "INTEGER"),  # ProPublica's raw code, kept for re-mapping
+        ("value_label", "TEXT"),           # OGE band wording, e.g. "Over $1,000,000"
+        ("oge_part", "INTEGER"),           # Form 278e part: 2/5/6 holdings, 7 transactions, 8 liabilities ...
+        ("doc_id", "INTEGER"),             # ProPublica document the row is attributed to (rows
+                                           # identical across reports appear once, under the latest)
+        ("metadata", "TEXT"),              # agreement text, liability terms, transaction details
+        ("endnote", "TEXT"),
+    ),
+    "disclosure_positions": (
+        ("doc_id", "INTEGER"),
+    ),
+}
+
+
+def _add_column(db, table, name, sql_type):
+    """Add a column; another process adding it first is not an error."""
+    try:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc):
+            raise
+
+
+def _add_missing_columns(db):
+    for table, columns in ADDED_COLUMNS.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns:
+            if name not in existing:
+                _add_column(db, table, name, sql_type)
+
+
+def _get_db(db_path=None):
+    """Open the investigation DB for writing, creating or upgrading the disclosure schema."""
+    db = sqlite3.connect(str(db_path or DB_PATH))
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=5000")
@@ -207,35 +246,90 @@ def _get_db():
             file TEXT
         );
     """)
+    _add_missing_columns(db)
     db.commit()
     return db
 
 
 # --- Value Category Mapping ---
 
-# ProPublica uses numeric IDs for OGE value ranges on Form 278
+class ValueBand(NamedTuple):
+    """An OGE value category: inclusive dollar bounds and the form's wording."""
+    low: int | None
+    high: int | None    # None for the open-ended "Over $X" categories
+    label: str | None   # None when the filing reports no value for the row
+
+
+NO_BAND = ValueBand(None, None, None)
+
+# ProPublica's value_category_id codes. The ids are NOT in band order (3 is
+# $50,001-$100,000, 5 is $15,001-$50,000, 9 is $250,001-$500,000, 12 means the
+# filing shows no value). Bounds and wording come from the site's own front-end
+# tables (label table and low/high functions in its app bundle, read 2026-12-02)
+# and agree with the OGE 278e PDFs behind tests/fixtures/propublica_disclosures/.
+# An earlier version of this table assumed ascending ids, which mis-stated most bands.
 VALUE_CATEGORIES = {
-    1: (0, 1_000),
-    2: (1_001, 15_000),
-    3: (15_001, 50_000),
-    4: (50_001, 100_000),
-    5: (100_001, 250_000),
-    6: (250_001, 500_000),
-    7: (500_001, 1_000_000),
-    8: (1_000_001, 5_000_000),
-    9: (5_000_001, 25_000_000),
-    10: (25_000_001, 50_000_000),
-    11: (50_000_001, 100_000_000),  # Added for completeness
-    12: (100_000_001, 250_000_000),  # "Over $100M" bracket
-    15: (250_000_001, 500_000_000),  # Upper brackets
+    1: ValueBand(0, 1_000, "None (or less than $1,001)"),
+    2: ValueBand(1_001, 15_000, "$1,001 - $15,000"),
+    3: ValueBand(50_001, 100_000, "$50,001 - $100,000"),
+    4: ValueBand(100_001, 250_000, "$100,001 - $250,000"),
+    5: ValueBand(15_001, 50_000, "$15,001 - $50,000"),
+    6: ValueBand(500_001, 1_000_000, "$500,001 - $1,000,000"),
+    7: ValueBand(25_000_001, 50_000_000, "$25,000,001 - $50,000,000"),
+    8: ValueBand(1_000_001, 5_000_000, "$1,000,001 - $5,000,000"),
+    9: ValueBand(250_001, 500_000, "$250,001 - $500,000"),
+    10: ValueBand(1_000_001, None, "Over $1,000,000"),
+    11: ValueBand(50_000_001, None, "Over $50,000,000"),
+    12: NO_BAND,
+    13: ValueBand(15_001, 25_000, "$15,001 - $25,000"),
+    14: ValueBand(25_001, 50_000, "$25,001 - $50,000"),
+    15: ValueBand(5_000_001, 25_000_000, "$5,000,001 - $25,000,000"),
 }
 
 
-def _value_range(category_id):
-    """Convert a value_category_id to (low, high) dollar range."""
-    if category_id is None:
-        return (None, None)
-    return VALUE_CATEGORIES.get(category_id, (None, None))
+def _as_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return None
+
+
+def value_band(category_id):
+    """Return the OGE band for a ProPublica value_category_id (NO_BAND if absent or unknown)."""
+    return VALUE_CATEGORIES.get(_as_int(category_id), NO_BAND)
+
+
+def is_unknown_value_category(category_id):
+    return category_id is not None and _as_int(category_id) not in VALUE_CATEGORIES
+
+
+# Liability rows (Form 278e part 8) repeat their amount as text in the
+# metadata, e.g. "type: Mortgage on Personal Residence, amount: $500,001 -
+# $1,000,000, year-incurred: 2021". Comparing that text with the decoded
+# category catches a wrong VALUE_CATEGORIES entry at import time. A liability
+# band ProPublica's value table lacks ($10,001 - $15,000) arrives as code 12,
+# no band; its amount stays in the stored metadata and is not a conflict.
+_DOLLARS = r"\$\d{1,3}(?:,\d{3})*"
+_METADATA_AMOUNT = re.compile(
+    rf"amount:\s*(None \(or less than {_DOLLARS}\)|Over {_DOLLARS}|{_DOLLARS}\s*-\s*{_DOLLARS})"
+)
+
+
+def metadata_band_conflict(entry):
+    """Return (stated amount, decoded label) when an entry's metadata contradicts its category."""
+    match = _METADATA_AMOUNT.search(entry.get("metadata") or "")
+    if not match or entry.get("value_category_id") is None:
+        return None
+    stated = re.sub(r"\s+", " ", match.group(1))
+    decoded = value_band(entry.get("value_category_id")).label
+    if decoded is None:
+        return None
+    if re.sub(r"\s", "", stated) != re.sub(r"\s", "", decoded):
+        return (stated, decoded)
+    return None
 
 
 # --- API Functions ---
@@ -284,7 +378,11 @@ def fetch_search(query):
 def fetch_appointee(slug):
     """Fetch full appointee record by slug. Returns (appointee_info, entries, documents)."""
     url = f"{BASE_URL}/appointees/{slug}/__data.json"
-    raw = _fetch_json(url, cache_ttl=86400)
+    return parse_appointee(_fetch_json(url, cache_ttl=86400))
+
+
+def parse_appointee(raw):
+    """Parse an appointee page's __data.json. Returns (appointee_info, entries, documents)."""
     if not raw:
         return None, [], []
 
@@ -442,17 +540,16 @@ def cmd_appointee(args):
         print(f"Appointee '{args.slug}' not found.", file=sys.stderr)
         sys.exit(1)
 
-    # Separate entries into positions (dsid=1, have metadata with role info)
-    # and assets (dsid=2, have value_category_id)
+    # Part 1 rows with role/date text are positions; every other row (holdings,
+    # agreements, compensation sources, transactions, liabilities, gifts) is
+    # listed with its Form 278e part number.
     positions = []
     assets = []
     for entry in entries:
         metadata = entry.get("metadata", "")
         dsid = entry.get("dsid")
 
-        # Entries with dsid=1 and metadata containing role/date info are positions
-        # Entries with dsid=2 or value_category_id are assets
-        if dsid == 1 and metadata:
+        if _is_position(entry):
             # Parse metadata: "Role, start - end" format
             pos = {
                 "entity_name": entry.get("description", ""),
@@ -476,13 +573,15 @@ def cmd_appointee(args):
             positions.append(pos)
         else:
             val_cat = entry.get("value_category_id")
-            val_low, val_high = _value_range(val_cat)
+            band = value_band(val_cat)
             asset = {
                 "entity_name": entry.get("description", ""),
                 "entity_id": entry.get("entity_id"),
+                "oge_part": dsid,
                 "value_category_id": val_cat,
-                "value_low": val_low,
-                "value_high": val_high,
+                "value_low": band.low,
+                "value_high": band.high,
+                "value_label": band.label,
                 "income_type": entry.get("income_type"),
                 "income_amount": entry.get("income_amount"),
                 "line_no": entry.get("line_no"),
@@ -574,20 +673,17 @@ def cmd_appointee(args):
 
     # Assets (show first 30, summarize rest)
     if assets:
-        print(f"\n--- Assets ({len(assets)}) ---")
+        print(f"\n--- Assets and other entries ({len(assets)}) ---")
+        print("  Form 278e parts: 2/5/6 holdings, 3 agreements, 4 compensation sources,"
+              " 7 transactions, 8 liabilities, 9 gifts")
         for asset in assets[:30]:
             entity = asset.get("entity_name", "?")
-            val_low = asset.get("value_low")
-            val_high = asset.get("value_high")
+            label = asset.get("value_label")
             income = asset.get("income_amount")
             income_type = asset.get("income_type")
             line = asset.get("line_no", "")
 
-            val_str = ""
-            if val_low is not None and val_high is not None:
-                val_str = f" (${val_low:,} - ${val_high:,})"
-            elif val_low is not None:
-                val_str = f" (>${val_low:,})"
+            val_str = f" ({label})" if label else ""
 
             inc_str = ""
             if income and str(income) != "0":
@@ -595,10 +691,28 @@ def cmd_appointee(args):
                 if income_type:
                     inc_str += f" ({income_type})"
 
-            print(f"  [{line}] {entity}{val_str}{inc_str}")
+            print(f"  [part {asset.get('oge_part')}, line {line}] {entity}{val_str}{inc_str}")
 
         if len(assets) > 30:
             print(f"  ... and {len(assets) - 30} more assets")
+
+
+def _resolve_profile_id():
+    """Resolve the pinned or active profile once per command (None when unavailable)."""
+    try:
+        from tools.investigation_context import get_active_profile_id
+        return get_active_profile_id() or None
+    except Exception:
+        return None
+
+
+def _warn_ingest_problems(slug, result):
+    for category_id, count in sorted(result["unknown_value_categories"].items(), key=str):
+        print(f"  WARNING {slug}: {count} row(s) with unknown value_category_id {category_id!r} "
+              "stored without a band; update VALUE_CATEGORIES", file=sys.stderr)
+    for line_no, stated, decoded in result["metadata_conflicts"]:
+        print(f"  WARNING {slug} line {line_no}: metadata states {stated!r} but category "
+              f"decodes to {decoded!r}; check VALUE_CATEGORIES", file=sys.stderr)
 
 
 def cmd_ingest(args):
@@ -608,15 +722,14 @@ def cmd_ingest(args):
         print(f"Appointee '{args.slug}' not found.", file=sys.stderr)
         sys.exit(1)
 
-    _ingest_one(args.slug, info, entries, documents)
+    result = _ingest_one(args.slug, info, entries, documents, profile_id=_resolve_profile_id())
+    _warn_ingest_problems(args.slug, result)
 
     name = info.get("name", args.slug)
-    position_count = sum(1 for e in entries if e.get("dsid") == 1 and e.get("metadata"))
-    asset_count = len(entries) - position_count
     print(f"Ingested: {name} ({args.slug})")
     print(f"  Documents: {len(documents)}")
-    print(f"  Positions: {position_count}")
-    print(f"  Assets: {asset_count}")
+    print(f"  Positions: {result['positions']}")
+    print(f"  Assets: {result['assets']}")
 
 
 def cmd_scan_entities(args):
@@ -702,7 +815,7 @@ def cmd_scan_entities(args):
                 all_appointees[slug] = match_info
             print(f" -> {len(results)} matches")
         else:
-            print(f" -> 0 matches")
+            print(" -> 0 matches")
 
     # Search person terms
     for i, term in enumerate(person_terms):
@@ -724,7 +837,7 @@ def cmd_scan_entities(args):
                 all_appointees[slug] = match_info
             print(f" -> {len(results)} matches")
         else:
-            print(f" -> 0 matches")
+            print(" -> 0 matches")
 
     # Build output
     output = {
@@ -855,8 +968,10 @@ def cmd_ingest_all(args):
 
     print(f"Ingesting {len(to_ingest)} appointees...")
 
+    profile_id = _resolve_profile_id()
     success = 0
     errors = []
+    slugs_with_warnings = 0
     for i, slug in enumerate(to_ingest):
         try:
             info, entries, documents = fetch_appointee(slug)
@@ -865,18 +980,22 @@ def cmd_ingest_all(args):
                 print(f"  [{i+1}/{len(to_ingest)}] {slug}: NOT FOUND")
                 continue
 
-            # Re-use the ingest logic
-            _ingest_one(slug, info, entries, documents)
+            result = _ingest_one(slug, info, entries, documents, profile_id=profile_id)
+            _warn_ingest_problems(slug, result)
+            if result["unknown_value_categories"] or result["metadata_conflicts"]:
+                slugs_with_warnings += 1
             name = info.get("name", slug)
-            asset_ct = len([e for e in entries if e.get("dsid") != 1])
             success += 1
             if (i + 1) % 50 == 0 or i == 0:
-                print(f"  [{i+1}/{len(to_ingest)}] {name}: {asset_ct} assets")
+                print(f"  [{i+1}/{len(to_ingest)}] {name}: {result['assets']} assets")
         except Exception as e:
             errors.append((slug, str(e)))
             print(f"  [{i+1}/{len(to_ingest)}] {slug}: ERROR - {e}")
 
     print(f"\nDone: {success} ingested, {skipped} skipped, {len(errors)} errors")
+    if slugs_with_warnings:
+        print(f"WARNING: {slugs_with_warnings} appointee(s) had unknown value codes or amount "
+              "conflicts; see the warnings above and check VALUE_CATEGORIES")
     if errors:
         print("Errors:")
         for slug, err in errors[:20]:
@@ -885,15 +1004,20 @@ def cmd_ingest_all(args):
             print(f"  ... +{len(errors) - 20} more")
 
 
-def _ingest_one(slug, info, entries, documents):
-    """Ingest a single appointee's data into investigation.db (shared logic)."""
-    db = _get_db()
+def _is_position(entry):
+    """Form 278e part 1 rows with a role/date text go to disclosure_positions."""
+    return entry.get("dsid") == 1 and bool(entry.get("metadata"))
 
-    try:
-        from tools.investigation_context import get_active_profile_id
-        profile_id = get_active_profile_id()
-    except Exception:
-        profile_id = None
+
+def _ingest_one(slug, info, entries, documents, *, profile_id=None, db_path=None):
+    """Replace one appointee's disclosure rows in the investigation DB.
+
+    A re-ingest keeps the profile_id already stored for the appointee, so
+    refreshing the data never moves it to another investigation profile.
+    Returns row counts plus any unknown value categories and metadata/category
+    conflicts, for the caller to report.
+    """
+    db = _get_db(db_path)
 
     name = info.get("name", "")
     appointee_id = info.get("id")
@@ -934,13 +1058,12 @@ def _ingest_one(slug, info, entries, documents):
             confirmation_status=excluded.confirmation_status,
             net_worth_low=excluded.net_worth_low, net_worth_high=excluded.net_worth_high,
             holdover=excluded.holdover, in_cabinet=excluded.in_cabinet,
-            profile_id=excluded.profile_id, fetched_at=CURRENT_TIMESTAMP
+            fetched_at=CURRENT_TIMESTAMP
     """, (
         appointee_id, name, slug, info.get("title"), info.get("agency_name"),
         info.get("confirmation_status"), nw_low, nw_high,
         holdover or 0, in_cabinet or 0, profile_id,
     ))
-    db.commit()
 
     disclosure_id = db.execute(
         "SELECT id FROM financial_disclosures WHERE slug = ?", (slug,)
@@ -954,14 +1077,15 @@ def _ingest_one(slug, info, entries, documents):
         db.execute("""
             INSERT INTO disclosure_documents (disclosure_id, doc_id, form_type, doc_url, file)
             VALUES (?, ?, ?, ?, ?)
-        """, (disclosure_id, doc.get("doc_id"), doc.get("form_type"),
+        """, (disclosure_id, _as_int(doc.get("doc_id")), doc.get("form_type"),
               doc.get("doc_url"), doc.get("file")))
 
+    result = {"positions": 0, "assets": 0, "unknown_value_categories": {}, "metadata_conflicts": []}
     for entry in entries:
         metadata = entry.get("metadata", "")
-        dsid = entry.get("dsid")
+        doc_id = _as_int(entry.get("doc_id"))
 
-        if dsid == 1 and metadata:
+        if _is_position(entry):
             pos_title = metadata
             start_date = None
             end_date = None
@@ -976,29 +1100,42 @@ def _ingest_one(slug, info, entries, documents):
 
             db.execute("""
                 INSERT INTO disclosure_positions
-                    (disclosure_id, organization, position_title, start_date, end_date, line_no)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (disclosure_id, organization, position_title, start_date, end_date, line_no,
+                     doc_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (disclosure_id, entry.get("description", ""), pos_title,
-                  start_date, end_date, entry.get("line_no")))
-        else:
-            val_cat = entry.get("value_category_id")
-            val_low, val_high = _value_range(val_cat)
-            income_amt = entry.get("income_amount")
-            if income_amt == 0:
-                income_amt = None
+                  start_date, end_date, entry.get("line_no"), doc_id))
+            result["positions"] += 1
+            continue
 
-            db.execute("""
-                INSERT INTO disclosure_assets
-                    (disclosure_id, entity_name, entity_id, asset_type,
-                     value_low, value_high, income_type, income_amount, line_no)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (disclosure_id, entry.get("description", ""), entry.get("entity_id"),
-                  entry.get("form_type"), val_low, val_high,
-                  entry.get("income_type"), str(income_amt) if income_amt else None,
-                  entry.get("line_no")))
+        val_cat = entry.get("value_category_id")
+        band = value_band(val_cat)
+        if is_unknown_value_category(val_cat):
+            unknown = result["unknown_value_categories"]
+            unknown[val_cat] = unknown.get(val_cat, 0) + 1
+        conflict = metadata_band_conflict(entry)
+        if conflict:
+            result["metadata_conflicts"].append((entry.get("line_no"), *conflict))
+        income_amt = entry.get("income_amount")
+        if income_amt == 0:
+            income_amt = None
+
+        db.execute("""
+            INSERT INTO disclosure_assets
+                (disclosure_id, entity_name, entity_id, asset_type,
+                 value_low, value_high, income_type, income_amount, line_no,
+                 value_category_id, value_label, oge_part, doc_id, metadata, endnote)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (disclosure_id, entry.get("description", ""), entry.get("entity_id"),
+              entry.get("form_type"), band.low, band.high,
+              entry.get("income_type"), str(income_amt) if income_amt else None,
+              entry.get("line_no"), _as_int(val_cat), band.label, _as_int(entry.get("dsid")),
+              doc_id, metadata or None, entry.get("endnote")))
+        result["assets"] += 1
 
     db.commit()
     db.close()
+    return result
 
 
 def cmd_stats(args):
@@ -1016,8 +1153,17 @@ def cmd_stats(args):
             print(f"  Value Range: ${low:,} - ${high:,}")
         print()
 
-    # Local stats
-    db = _get_db()
+    # Local stats (read-only: a stats call never creates or migrates the database)
+    if not DB_PATH.exists():
+        print(f"No local database at {DB_PATH}")
+        return
+    db = sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "financial_disclosures" not in tables:
+        print("No disclosures ingested yet.")
+        db.close()
+        return
 
     disc_count = db.execute("SELECT COUNT(*) FROM financial_disclosures").fetchone()[0]
     asset_count = db.execute("SELECT COUNT(*) FROM disclosure_assets").fetchone()[0]
@@ -1037,7 +1183,7 @@ def cmd_stats(args):
             ORDER BY fetched_at DESC
             LIMIT 10
         """).fetchall()
-        print(f"\n  Recently ingested:")
+        print("\n  Recently ingested:")
         for row in rows:
             nw = ""
             if row["net_worth_low"]:
@@ -1091,7 +1237,7 @@ def main():
     add_output_args(p_scan)
 
     # stats
-    p_stats = sub.add_parser("stats", help="Show database and ingestion stats")
+    sub.add_parser("stats", help="Show database and ingestion stats")
 
     args = parser.parse_args()
 
