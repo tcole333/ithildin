@@ -316,7 +316,9 @@ def metadata_band_conflict(entry):
         return None
     stated = re.sub(r"\s+", " ", match.group(1))
     decoded = value_band(entry.get("value_category_id")).label
-    if decoded is not None and stated != decoded:
+    if decoded is None:
+        return None
+    if re.sub(r"\s", "", stated) != re.sub(r"\s", "", decoded):
         return (stated, decoded)
     return None
 

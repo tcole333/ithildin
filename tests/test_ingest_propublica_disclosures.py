@@ -218,6 +218,16 @@ def test_liability_amount_text_that_contradicts_the_category_is_reported(db_path
     assert result["metadata_conflicts"] == [("3", "$500,001 - $1,000,000", "$250,001 - $500,000")]
 
 
+def test_liability_amount_written_without_spaces_is_not_a_conflict():
+    # Liability text as ProPublica serves it for vance-jd, document 6883, part 8 line 1.
+    entry = {
+        "metadata": "type: Mortgage, amount: $250,001-$500,000, year-incurred: 2014, rate: 3.88%, term: 30 years",
+        "value_category_id": 9,
+    }
+
+    assert importer.metadata_band_conflict(entry) is None
+
+
 def test_reingest_keeps_the_profile_an_appointee_was_first_filed_under(db_path):
     _ingest(db_path, "mccord-antoine", profile_id=None)
     _ingest(db_path, "fitzhugh-peter", profile_id="tech-right")
