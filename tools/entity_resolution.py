@@ -698,7 +698,8 @@ def cmd_scan(args):
                 continue
             score = fuzz.token_sort_ratio(norms[i], norms[j])
             conf = classify_confidence(score)
-            if conf:
+            # A pair the write path would keep apart is not a merge candidate.
+            if conf and not distinguishing_tokens_differ(norms[i], norms[j]):
                 for ea in norm_map[norms[i]]:
                     for eb in norm_map[norms[j]]:
                         candidates.append({

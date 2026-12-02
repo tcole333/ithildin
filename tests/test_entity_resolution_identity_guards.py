@@ -4,10 +4,13 @@ That covers jurisdiction, identifiers such as an EIN, and the numbers, Roman
 numerals, ordinals and Jr/Sr markers that tell the members of a series apart.
 """
 
+import json
+import sys
+
 import pytest
 from rapidfuzz import fuzz
 
-from tools import lead_tracker
+from tools import entity_resolution, lead_tracker
 from tools.entity_resolution import (
     DEFAULT_MATCH_THRESHOLD,
     EntityResolutionAmbiguity,
@@ -212,3 +215,26 @@ def test_fuzzy_match_falls_through_past_rejected_series_members(entities):
 
     assert resolved.action == "fuzzy"
     assert resolved.entity_id == variant_id
+
+
+def test_duplicate_scan_does_not_offer_series_members_as_merge_candidates(entities, tmp_path, monkeypatch):
+    for name in (
+        "Valar Global Fund II LP",
+        "Valar Global Fund III LP",
+        "Northwind Trading Partners",
+        "Northwind Trading Partner",
+    ):
+        insert_entity(entities, name)
+    entities.commit()
+    report = tmp_path / "scan.json"
+    monkeypatch.setattr(entity_resolution, "DB_PATH", lead_tracker.DB_PATH)
+    monkeypatch.setattr(sys, "argv", ["entity_resolution.py", "scan", "--output", str(report)])
+
+    entity_resolution.main()
+
+    pairs = {
+        frozenset((candidate["entity_a_name"], candidate["entity_b_name"]))
+        for candidate in json.loads(report.read_text())["candidates"]
+    }
+    assert frozenset(("Northwind Trading Partners", "Northwind Trading Partner")) in pairs
+    assert frozenset(("Valar Global Fund II LP", "Valar Global Fund III LP")) not in pairs
