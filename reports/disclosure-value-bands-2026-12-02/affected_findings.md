@@ -5,6 +5,13 @@ Audit of `findings` and `finding_evidence` in the live `investigation.db`
 Each value is tied to the named filer's `disclosure_assets` row and compared
 with the band the filing shows.
 
+All 130 were acted on later on 2026-12-02. 11 were corrected in place, 8 were
+retracted and 111 were disputed, and replacement findings #16778-#16786 were
+filed. The action for each finding is listed under "Step 2: applied" in
+`REPORT.md`, and the reasons are in `corrections`
+(`corrected_by='claude:oge-value-bands-fix'`). The table below still shows each
+finding as it read before step 2.
+
 How to read the table:
 - **claim/conf:** claim_type and confidence. dq = direct_quote, para =
   paraphrase, syn = synthesis, inf = inference. All rows are `unverified`.

@@ -5,9 +5,10 @@ importer fix `2dfcfe85` (with `bff46b27` and `7280cd24`), repair script
 `5b075107`, and review fixes in a later commit. Counts about the live database
 were read before the repair through `file:...?mode=ro&immutable=1`.
 
-**Update, 2026-12-02 16:45 UTC: step 1 has been applied to the live
-`investigation.db`** with the user's go-ahead (see "Step 1: applied" below).
-Steps 2 and 3 have not been done.
+**Update, 2026-12-02: steps 1 and 2 have been applied to the live
+`investigation.db`** with the user's go-ahead: the bands were repaired at 16:45
+UTC and the 130 findings were corrected, disputed or retracted at 21:03 UTC
+(see "Step 1: applied" and "Step 2: applied" below). Step 3 has not been done.
 
 ## Summary
 
@@ -27,14 +28,15 @@ Steps 2 and 3 have not been done.
   totals), `disclosure_positions`, `disclosure_documents`.
 - **130 findings quote or build on the wrong values**: 129 in `tech-right`,
   created 2026-03-05/06, plus one in `parlatore` that cites one of them. 102 are
-  `direct_quote` and 11 carry confidence `confirmed`. All are still `unverified`
-  and none has a dispute or correction. One more (#4703) is unsure. The list is in
-  `affected_findings.md`.
+  `direct_quote` and 11 carry confidence `confirmed`. Before step 2 all were
+  `unverified` and none had a dispute or correction. One more (#4703) is unsure.
+  The list is in `affected_findings.md`.
 - Recommended order:
-  1. Run the tested in-place repair (seconds, exact, backed up).
-  2. Correct or dispute the 130 findings.
-  3. Decide separately whether to refresh from ProPublica.
-  None of this has been done yet.
+  1. Run the tested in-place repair (seconds, exact, backed up). Done.
+  2. Correct or dispute the 130 findings. Done: 11 corrected in place, 8
+     retracted, 111 disputed, and 9 replacement findings (#16778-#16786) that
+     quote the filings.
+  3. Decide separately whether to refresh from ProPublica. Not done.
 
 ## Cause and evidence
 
@@ -191,7 +193,7 @@ Blind spots: only `findings` and `finding_evidence` were searched. Leads, lead
 notes, reports, dossiers and published content may repeat these values; values
 written in words, and bands stripped down to "K-K", can be missed.
 
-## Correction plan (needs your go-ahead; nothing has been written)
+## Correction plan (steps 1 and 2 applied; step 3 not done)
 
 ### Step 1: applied 2026-12-02
 
@@ -277,7 +279,108 @@ To undo, the backup is a complete copy. Each changed row can also be reversed
 from `corrections` and `value_category_id` without discarding other sessions'
 later writes.
 
-### Step 2: correct the findings (after step 1, needs your go-ahead)
+### Step 2: applied 2026-12-02
+
+- **Method.** The changes went in as a batch through the tracker's own
+  functions (`add_finding`, `update_finding`, `retract_finding`,
+  `dispute_finding`, `relate_findings`), with
+  `corrected_by='claude:oge-value-bands-fix'`. The replacement findings carry
+  `agent_run_id='oge-value-bands-fix-2026-12-02'`. The batch was rehearsed on a
+  full copy, including a second run that changed nothing, and applied to the
+  live file at 21:02-21:03 UTC.
+- **Why most findings are disputed rather than corrected.** `correct`
+  re-validates the whole record. It accepted 12 of the 130 and refused 118 for
+  defects in the records' own provenance:
+  - 83 carry the unsupported source token `propublica`;
+  - 30 are `direct_quote` with no source quote;
+  - 5 cite local files that do not exist, or a URL stored as a file.
+
+  Repairing that provenance would mean changing two fields at once (claim type
+  and sources), which `correct` cannot do. The refused findings were therefore
+  disputed with the filing bands in the reason, as the plan allowed.
+- **Outcome:**
+
+  | Action | Count | Findings |
+  |---|---:|---|
+  | Corrected in place (summary or detail) | 11 | #5641, #5654, #5690, #5760, #5769, #5773, #5949, #5952, #5958, #5962, #5967 |
+  | Retracted | 8 | #5211, #5220, #5235, #5239, #5290, #5629, #5653, #5993 |
+  | Disputed | 111 | the other 111 in `affected_findings.md` |
+  | Replacement findings | 9 | #16778-#16786 |
+
+- **Replacement findings.** Each one quotes the filing PDF on DocumentCloud
+  through a page-anchored URL, and every quote was checked against
+  DocumentCloud's text layer. All are `direct_quote`, confidence `confirmed`,
+  status `unverified`, profile `tech-right`.
+
+  | New | Filer | DocumentCloud | Relation |
+  |---|---|---|---|
+  | #16778 | McCord | 26495196 | supersedes #5211 |
+  | #16779 | Obadal | 25971920 | supersedes #5217; contradicts #5237 |
+  | #16780 | Overbaugh | 26495382 (278-T) | supersedes #5220, #5225 |
+  | #16781 | Minor | 26101964 | supersedes #5870; contradicts #5215, #5238, #5944 |
+  | #16782 | Alm | 26495395 | supersedes #5212; contradicts #5730 |
+  | #16783 | Cao | 25971548 | supersedes #5222; contradicts #5252, #11054 |
+  | #16784 | Brazell | 26101885 | contradicts #5261, #5420 |
+  | #16785 | Howery | 25971902 | contradicts #5623, #5626, #5627, #5656, #5657 |
+  | #16786 | Wright | 25971298 | supersedes #5235; contradicts #5290, #5291 |
+
+- **Dependencies recorded:** 19 `depends_on` relations.
+  - #5239 depends on #5217, #5219 and #5220.
+  - #5290 depends on #5235, #5240, #5242, #5251, #5257, #5269 and #5278.
+  - #5291 depends on #5235 and #5290.
+  - #5420 depends on #5261.
+  - #5656 depends on #5623 and #5627.
+  - #5657 depends on #5623 and #5626.
+  - #5675 depends on #5627.
+  - #11054 depends on #5252.
+- **Changes from the plan below:**
+  - #5276 and #5291 were disputed, not retracted. Most of each (the
+    revolving-door counts; the Thiel-network and still-employed patterns) does
+    not depend on the bands. One sentence in each does.
+  - A ninth replacement, #16786, was added for Wright. His filing values his
+    Liberty Energy stock at over $50,000,000 (line 6). Retracting the
+    "$1.2B-$2.95B" total without a replacement would have lost a real conflict.
+  - Derived findings point to the findings they were built on with
+    `depends_on`. Their `contradicts` relation comes from a replacement finding,
+    except for #5675: no replacement addresses its crypto total.
+- **What the filings changed beyond the numbers:**
+  - Overbaugh's six "defense holdings" are 278-T sales on 09/24/2025. His
+    nominee report does not list them.
+  - Brazell's SAIC line is salary and bonus. Her SAIC arrangement says the
+    accrued dividends are below the Part 2 reporting threshold.
+  - Howery's Bitcoin and SpaceX lines and Wright's Liberty Energy line include
+    the open-ended "Over $50,000,000" band. The filings therefore set floors but
+    no ceilings: about $90 million across Howery's five Bitcoin lines, more than
+    $100 million across his two SpaceX lines.
+  - Cao's CACI items are higher in the filing than the findings said.
+- **Side effect:** editing #5654 and #5690 triggered the tracker's cap for
+  `synthesis`, which lowered their confidence from high to medium. Both changes
+  are logged as `refinement` corrections.
+- **Writes:**
+  - 132 rows in `corrections`: 11 field corrections, 2 confidence caps, 8
+    retractions and 111 disputes.
+  - 43 rows in `finding_relations`.
+  - 9 findings with 19 evidence rows.
+  - No connection or lead note was touched: none of the retracted findings has
+    a connection or a lead.
+- **Verified afterwards:**
+  - Every finding is in its intended state.
+  - The corrected text no longer holds the old values.
+  - No `{R-...}` placeholder is left in any reason.
+  - `PRAGMA quick_check` is ok.
+  - Findings: 16,770 (max id 16,786). Statuses: 171 disputed, 313 retracted.
+- **Backup** taken immediately before:
+  `~/ithildin-snapshots/investigation-20261202-pre-findings-fix.db` (338,493,440
+  bytes; sha256 `9271c692884933b6896a7e7d848cbae0f2310779019d607e8a8cc699d30ffd15`,
+  recorded beside it). Each change can also be reversed from `corrections`.
+- **Not done:**
+  - The 119 retracted or disputed findings keep their original text, flagged by
+    their status. Correcting that text in place would first need their
+    provenance repaired (claim type and source token in one step), which the
+    tracker cannot do.
+  - #4703 (unsure) was left alone.
+
+The plan as written before the run:
 
 - **Default per finding:** `uv run python tools/findings_tracker.py correct <id>
   --field summary|detail --value '<text with the filing band>' --reason '<code,
@@ -362,3 +465,11 @@ rather let unscoped rows take the active profile, the upsert can use
   in the stored metadata text.
 - The findings audit did not search leads, lead notes, reports, dossiers or
   published content; the same wrong values may sit there.
+- The 118 findings that `correct` refused keep their wrong text under a dispute
+  or retraction. Their text could be corrected in place only after a provenance
+  repair, which needs changing claim type and source token together. The
+  tracker cannot do that today; it would take a tracker change or audited
+  direct SQL.
+- Wright's other energy holdings were not restated: #16786 covers his Liberty
+  Energy lines only. A fresh tally from the repaired `disclosure_assets` rows
+  would replace the retracted totals in #5235 and #5290.
