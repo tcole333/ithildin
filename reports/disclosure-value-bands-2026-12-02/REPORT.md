@@ -2,9 +2,12 @@
 
 Date: 2026-12-02. Branch `codex/oge-value-bands-fix`, local and not pushed:
 importer fix `2dfcfe85` (with `bff46b27` and `7280cd24`), repair script
-`5b075107`, and review fixes in a later commit. The live `investigation.db` has
-**not** been changed; everything below about it was read through
-`file:...?mode=ro&immutable=1`.
+`5b075107`, and review fixes in a later commit. Counts about the live database
+were read before the repair through `file:...?mode=ro&immutable=1`.
+
+**Update, 2026-12-02 16:45 UTC: step 1 has been applied to the live
+`investigation.db`** with the user's go-ahead (see "Step 1: applied" below).
+Steps 2 and 3 have not been done.
 
 ## Summary
 
@@ -190,7 +193,27 @@ written in words, and bands stripped down to "K-K", can be missed.
 
 ## Correction plan (needs your go-ahead; nothing has been written)
 
-### Step 1, recommended now: in-place repair of the March import
+### Step 1: applied 2026-12-02
+
+- **Pre-checks.** No process had the database open (`lsof`), no worker process
+  was running, and worker heartbeats were last seen in March, so the queue was not
+  paused. The read-only dry run on the live file matched the counts below exactly.
+- **Run.** `--apply` relabelled 126,604 rows and corrected 62,266 bands across
+  1,435 filers. The write lock was held 1.43 s, and 124,343 audit rows went into
+  `corrections` (16:45:47-16:45:49 UTC).
+- **Verified afterwards:**
+  - 0 legacy rows left, and a second dry run finds nothing.
+  - Row counts are unchanged (135,150 assets, 16,723 findings).
+  - The five reported cases read as in the "Filing" column.
+  - `PRAGMA quick_check` is ok on the live file and the backup.
+  - The file is now 337 MB.
+- **Backup.**
+  `~/ithildin-snapshots/investigation-20261202-pre-band-repair.db` (290,537,472
+  bytes; sha256 `9634d966b6d94970e242500573b59a53de1dd76cebf7497a26e94e267b32afc2`,
+  recorded beside it). It holds the pre-repair values; for example, McCord's
+  options are still stored there as $5,000,001-$25,000,000.
+
+The plan as written before the run:
 
 Why it is exact: the old table gave each code its own stored pair, so every row
 with a band maps back to one code. ProPublica's codes have not moved since the March
