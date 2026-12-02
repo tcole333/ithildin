@@ -1,9 +1,10 @@
 # OGE 278e value bands in `disclosure_assets`: defect, impact and correction plan
 
 Date: 2026-12-02. Branch `codex/oge-value-bands-fix`, local and not pushed:
-importer fix `2dfcfe85` (with `bff46b27` and `7280cd24`) and repair script
-`5b075107`. The live `investigation.db` has **not** been changed; everything
-below about it was read through `file:...?mode=ro&immutable=1`.
+importer fix `2dfcfe85` (with `bff46b27` and `7280cd24`), repair script
+`5b075107`, and review fixes in a later commit. The live `investigation.db` has
+**not** been changed; everything below about it was read through
+`file:...?mode=ro&immutable=1`.
 
 ## Summary
 
@@ -206,19 +207,36 @@ uv run python scripts/repair_disclosure_value_bands.py --db /Users/travcole/proj
 uv run python scripts/repair_disclosure_value_bands.py --db /Users/travcole/projects/osint-research/investigation.db --apply --backup ~/ithildin-snapshots/investigation.db.pre-band-repair-20261202
 ```
 
-Run it when no other session is writing the database; it holds the write lock
-for a few seconds. It copies the database to the backup path first, then in one
-transaction re-decodes the 126,604 rows that have a band, fills
-`value_category_id` and `value_label`, and logs every changed column in
+Before applying, pause the worker queue (`uv run python scripts/queue_tools.py
+pause`) and make sure no interactive session is writing. Then run the dry run
+again: the counts here were read with `immutable=1` while the WAL file was empty,
+and the script's own read-only dry run is the authoritative count.
+
+`--apply` refuses without a `corrections` table or if the backup path exists. It
+copies the database to the backup path first, before taking the write lock. Then
+in one transaction it re-plans, re-decodes the 126,604 rows that have a band,
+fills `value_category_id` and `value_label`, and logs every changed column in
 `corrections` (`table_name='disclosure_assets'`, `correction_type='factual_error'`,
-reason naming the code and the filing band). Rehearsed on a copy of today's
-database: 62,266 bands changed across 1,435 filers, nothing unrecognised,
-`PRAGMA quick_check` ok, about 3 seconds. A second run changes nothing.
+a reason naming the code and the filing band, and
+`corrected_by='repair_disclosure_value_bands'`).
+
+Rehearsed twice on copies of today's database:
+- 62,266 bands changed across 1,435 filers; nothing unrecognised;
+  `PRAGMA quick_check` ok.
+- The write lock was held 1.5 s. Other tools wait 5 s for the lock before
+  failing, which is why the queue should be paused anyway.
+- A second run changes nothing.
 
 Trade-off to decide: the per-column log adds 124,343 rows to `corrections`
-(the table has 14,447 today). The backup, the script and the stored
-`value_category_id` already make the change reproducible, so a single summary
-entry would also be defensible; the script currently logs per row.
+(14,447 today). The file grew from 290 MB to 337 MB, mostly from those rows, and
+`findings_tracker.py stats` will show the larger total. The backup, the script
+and the stored `value_category_id` already make the change reproducible, so a
+single summary entry would also be defensible. The script currently logs per
+column.
+
+Until this branch is merged, other checkouts still run the old importer, and an
+`ingest` from one of them writes old-table bands again. After merging, run the
+dry run once more and expect 0 rows.
 
 What step 1 does not do: legacy rows keep NULL `oge_part`, `doc_id`, `metadata`
 and `endnote`, so liabilities and 278-T transactions stay indistinguishable from
@@ -232,6 +250,9 @@ sqlite3 /Users/travcole/projects/osint-research/investigation.db "SELECT COUNT(*
 ```
 
 (expect 0), and the five reported cases above read as in the "Filing" column.
+To undo, the backup is a complete copy. Each changed row can also be reversed
+from `corrections` and `value_category_id` without discarding other sessions'
+later writes.
 
 ### Step 2: correct the findings (after step 1, needs your go-ahead)
 
@@ -280,20 +301,35 @@ ITHILDIN_DB_PATH=/path/to/copy/investigation.db uv run python tools/ingest_propu
 ```
 
 Nothing references `disclosure_assets.id` (checked `finding_evidence`,
-`connection_evidence` and finding text), so new row ids are harmless. The fixed
-importer keeps each appointee's existing `profile_id` (all 1,472 are NULL today).
+`connection_evidence` and finding text), so new row ids are harmless. Step 1's
+audit rows would then point at deleted ids; ids are never reused.
+
+The fixed importer keeps each appointee's existing `profile_id` on re-ingest,
+including none: all 1,472 are NULL today and stay unscoped, whatever profile is
+active. That is deliberate, so a refresh never re-scopes the data. If you would
+rather let unscoped rows take the active profile, the upsert can use
+`COALESCE(financial_disclosures.profile_id, excluded.profile_id)` instead.
 
 ## Verification
 
-- 45 tests (`tests/test_ingest_propublica_disclosures.py`: 39,
-  `tests/test_repair_disclosure_value_bands.py`: 6) on five real ProPublica
+- 48 tests (`tests/test_ingest_propublica_disclosures.py`: 40,
+  `tests/test_repair_disclosure_value_bands.py`: 8) on five real ProPublica
   responses whose bands were read from the PDFs. With the old table restored,
-  32 of the 39 importer tests fail.
+  32 of the 40 importer tests fail.
 - Repair rehearsed on a full copy of the live database (above).
 - Full suite run on `2dfcfe85`: 6,549 passed, 269 skipped (opt-in live-data
-  tests), 0 failed. The later commits add the repair script and change only the
-  importer's display and amount comparison; nothing else imports either file, and
-  the 45 targeted tests pass on the final tree.
+  tests), 0 failed. The later commits add the repair script and touch only
+  the importer's display, amount comparison and column migration. Nothing else
+  imports either file, and the 48 targeted tests pass on the final tree.
+- An independent code review found no way the repair could corrupt or partly
+  update the database. It checked atomicity, the backup with an unflushed WAL
+  and open readers, the guards, and idempotence on WAL-mode copies. Its points
+  are fixed: the backup moved before the write lock, the repair refuses without
+  `corrections`, a column added concurrently is tolerated, and `ingest-all` now
+  counts its warnings. It also confirmed codes 7, 11 and 15 against ProPublica's
+  rendered pages.
+- Not tested: the read-only `stats` path (it calls ProPublica first) and
+  `ITHILDIN_DB_PATH` handling.
 
 ## Follow-ups not done here
 
