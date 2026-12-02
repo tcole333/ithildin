@@ -664,7 +664,9 @@ def cmd_appointee(args):
 
     # Assets (show first 30, summarize rest)
     if assets:
-        print(f"\n--- Assets ({len(assets)}) ---")
+        print(f"\n--- Assets and other entries ({len(assets)}) ---")
+        print("  Form 278e parts: 2/5/6 holdings, 3 agreements, 4 compensation sources,"
+              " 7 transactions, 8 liabilities, 9 gifts")
         for asset in assets[:30]:
             entity = asset.get("entity_name", "?")
             label = asset.get("value_label")
@@ -680,7 +682,7 @@ def cmd_appointee(args):
                 if income_type:
                     inc_str += f" ({income_type})"
 
-            print(f"  [{line}] {entity}{val_str}{inc_str}")
+            print(f"  [part {asset.get('oge_part')}, line {line}] {entity}{val_str}{inc_str}")
 
         if len(assets) > 30:
             print(f"  ... and {len(assets) - 30} more assets")
