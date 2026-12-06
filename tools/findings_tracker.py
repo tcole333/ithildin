@@ -1710,6 +1710,256 @@ def verify_finding(finding_id, verified_by="human"):
         db.close()
 
 
+STATUS_RESET_TARGETS = {"unverified", "disputed"}
+
+
+def set_finding_status(finding_id, status, reason, corrected_by=None):
+    """Move a finding to 'unverified' or 'disputed' with an audit row.
+
+    Undoes a mistaken dispute or clears a stale verification without raw SQL.
+    'verified' still goes through verify_finding (publication gates) and
+    'retracted' through retract_finding (cascades); neither is set here.
+    """
+    if status not in STATUS_RESET_TARGETS:
+        raise ValueError(
+            f"set-status accepts {sorted(STATUS_RESET_TARGETS)}; use verify or retract for other states"
+        )
+    if not str(reason or "").strip():
+        raise ValueError("A reason is required to change a finding's status")
+    db = _get_db_standalone()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        finding = db.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
+        if finding is None:
+            raise ValueError(f"Finding #{finding_id} does not exist")
+        old_status = finding["verification_status"]
+        if old_status == "retracted":
+            raise ValueError(f"Finding #{finding_id} is retracted; file a replacement instead")
+        if old_status == status:
+            db.rollback()
+            return False
+        db.execute(
+            """INSERT INTO corrections (table_name, record_id, field_name, old_value, new_value,
+                                        reason, corrected_by, correction_type)
+               VALUES ('findings', ?, 'verification_status', ?, ?, ?, ?, 'refinement')""",
+            (finding_id, old_status, status, reason, corrected_by),
+        )
+        if status == "unverified":
+            db.execute(
+                "UPDATE findings SET verification_status = 'unverified', verified_by = NULL, "
+                "verified_at = NULL WHERE id = ?",
+                (finding_id,),
+            )
+        else:
+            db.execute(
+                "UPDATE findings SET verification_status = ?, verified_by = ?, verified_at = ? WHERE id = ?",
+                (status, corrected_by, datetime.now(timezone.utc).isoformat(), finding_id),
+            )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def correct_finding_fields(
+    finding_id, changes, reason, correction_type="refinement", corrected_by=None
+):
+    """Apply several field corrections atomically, validating only the end state.
+
+    Lets a legacy record be repaired in one step, for example replacing an
+    unparseable source_datasets value together with the summary and confidence,
+    where one-field-at-a-time update_finding calls would be refused or would
+    trip intermediate confidence caps. Returns the effective confidence.
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("changes must be a non-empty mapping of field -> value")
+    unknown = set(changes) - ALLOWED_CORRECT_FIELDS
+    if unknown:
+        raise ValueError(
+            f"Cannot correct field(s) {sorted(unknown)}. Allowed: {', '.join(sorted(ALLOWED_CORRECT_FIELDS))}"
+        )
+    if not str(reason or "").strip():
+        raise ValueError("A correction reason is required")
+    db = _get_db_standalone()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        finding = db.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
+        if finding is None:
+            raise ValueError(f"Finding #{finding_id} does not exist")
+        candidate = dict(finding)
+        stored = {}
+        for field, value in changes.items():
+            if field == "source_datasets":
+                value = json.dumps(_validate_source_datasets(
+                    json.loads(value) if isinstance(value, str) else value))
+            elif field in {"lead_id", "thread_id"}:
+                value = None if value in (None, "") else int(value)
+            stored[field] = value
+            candidate[field] = value
+        if "thread_id" in stored or "profile_id" in stored:
+            candidate["thread_id"] = _resolve_finding_thread_id(
+                db, candidate["thread_id"], candidate["profile_id"])
+            stored["thread_id"] = candidate["thread_id"]
+        effective = _validate_finding_candidate(candidate, _finding_evidence_rows(db, finding_id))
+        changed = False
+        for field, value in stored.items():
+            old_value = finding[field]
+            if old_value == value:
+                continue
+            changed = True
+            db.execute(
+                """INSERT INTO corrections (table_name, record_id, field_name, old_value, new_value,
+                                            reason, corrected_by, correction_type)
+                   VALUES ('findings', ?, ?, ?, ?, ?, ?, ?)""",
+                (finding_id, field, None if old_value is None else str(old_value), str(value),
+                 reason, corrected_by, correction_type),
+            )
+            if field == "date_of_event":
+                event_date_iso, date_precision = _normalize_event_date(value)
+                db.execute(
+                    "UPDATE findings SET date_of_event = ?, event_date_iso = ?, date_precision = ? WHERE id = ?",
+                    (value, event_date_iso, date_precision, finding_id),
+                )
+            else:
+                db.execute(f"UPDATE findings SET {field} = ? WHERE id = ?", (value, finding_id))
+        requested = candidate["confidence"]
+        if effective != requested:
+            db.execute(
+                """INSERT INTO corrections (table_name, record_id, field_name, old_value, new_value,
+                                            reason, corrected_by, correction_type)
+                   VALUES ('findings', ?, 'confidence', ?, ?, ?, ?, 'refinement')""",
+                (finding_id, requested, effective,
+                 f"Apply claim/source confidence cap after correction: {reason}", corrected_by),
+            )
+            changed = True
+        db.execute(
+            "UPDATE findings SET confidence = ?, confidence_requested = ? WHERE id = ?",
+            (effective, requested, finding_id),
+        )
+        if "target_name" in stored and finding["target_name"] != stored["target_name"]:
+            _reconcile_finding_subject(db, finding, stored["target_name"], reason, corrected_by)
+        if changed:
+            _invalidate_verified_finding(db, finding, reason, corrected_by)
+        db.commit()
+        return effective
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _local_copy_text(path):
+    """Text of a locally saved copy of remote evidence (txt/html/xml/json/csv, .gz, PDF)."""
+    import gzip
+    import html as html_lib
+    import subprocess
+
+    path = _local_evidence_path(str(path))
+    if not path.is_file():
+        raise ValueError(f"local copy does not exist: {path}")
+    if path.suffix.lower() == ".pdf":
+        parts = []
+        for args in (["pdftotext", str(path), "-"], ["pdftotext", "-layout", str(path), "-"]):
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            parts.append(result.stdout)
+        text = "\n".join(parts)
+    elif path.suffix.lower() == ".gz":
+        text = gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace")
+    else:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"\.(x?html?|xml)(\.gz)?$", path.name, flags=re.IGNORECASE):
+        text = text + "\n" + html_lib.unescape(re.sub(r"<[^>]+>", " ", text))
+    return text
+
+
+def check_quote_against_local_copy(quote, path):
+    """Return 'exact', 'words' or 'mismatch' for a quote against a local copy.
+
+    'exact' is a whitespace/case-normalized substring match. 'words' means the
+    quote's words occur contiguously and in order once markup and punctuation
+    are ignored, which covers table rows quoted as 'a | b | c'.
+    """
+    import html as html_lib
+
+    text = _local_copy_text(path)
+    if _normalize_quote_text(quote) in _normalize_quote_text(text):
+        return "exact"
+    unescaped = html_lib.unescape(text)
+    if _normalize_quote_text(quote) in _normalize_quote_text(unescaped):
+        return "exact"
+
+    def words(value):
+        value = html_lib.unescape(re.sub(r"<[^>]+>", " ", str(value)))
+        return " " + " ".join(re.findall(r"\w+", value.casefold())) + " "
+
+    quote_words = words(quote)
+    if quote_words.strip() and quote_words in words(text):
+        return "words"
+    return "mismatch"
+
+
+SPEC_FIELDS = {
+    "target_name", "summary", "finding_type", "detail", "evidence_ids", "source_datasets",
+    "confidence", "date_of_event", "lead_id", "claim_type", "source_quotes", "thread_id",
+    "email_sender", "profile_id",
+}
+
+
+def add_findings_from_spec(spec, *, agent_run_id=None, dry_run=False):
+    """File a list of findings from a JSON spec in one transaction.
+
+    Each entry takes add_finding's keyword names, plus optional 'key' (echoed in
+    the result) and 'local_paths' ({evidence_ref: saved copy}). Quotes on refs
+    with a local copy are checked before anything is written; any mismatch
+    aborts the whole batch. Returns [{'key', 'id', 'quote_checks'}].
+    """
+    if not isinstance(spec, list) or not spec:
+        raise ValueError("spec must be a non-empty list of findings")
+    planned = []
+    problems = []
+    for index, entry in enumerate(spec):
+        label = entry.get("key") or f"#{index}"
+        checks = {}
+        for ref, path in (entry.get("local_paths") or {}).items():
+            quote = ((entry.get("source_quotes") or {}).get(ref) or {}).get("quote")
+            if not quote:
+                problems.append(f"{label}: no quote for {ref}")
+                continue
+            try:
+                checks[ref] = check_quote_against_local_copy(quote, path)
+            except ValueError as exc:
+                problems.append(f"{label}: {exc}")
+                continue
+            if checks[ref] == "mismatch":
+                problems.append(f"{label}: quote not found in {path}: {quote[:80]!r}")
+        planned.append((label, {k: v for k, v in entry.items() if k in SPEC_FIELDS}, checks))
+    if problems:
+        raise ValueError("spec quote check failed:\n  " + "\n  ".join(problems))
+    db = _get_db_standalone()
+    results = []
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for label, fields, checks in planned:
+            if not fields.get("profile_id"):
+                fields["profile_id"] = _detect_active_profile()
+            finding_id = add_finding_to_db(db, agent_run_id=agent_run_id, **fields)
+            results.append({"key": label, "id": finding_id, "quote_checks": checks})
+        if dry_run:
+            db.rollback()
+        else:
+            db.commit()
+        return results
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def dispute_finding(finding_id, reason, corrected_by=None):
     """Mark a finding as disputed with reason recorded in corrections."""
     db = _get_db_standalone()
@@ -3748,6 +3998,39 @@ def main():
     verify_p.add_argument("id", type=int)
     verify_p.add_argument("--by", default="human", help="Who verified (default: human)")
 
+    # set-status
+    set_status_p = subparsers.add_parser(
+        "set-status", help="Set a finding to unverified or disputed with an audit row"
+    )
+    set_status_p.add_argument("id", type=int)
+    set_status_p.add_argument("status", choices=sorted(STATUS_RESET_TARGETS))
+    set_status_p.add_argument("--reason", "-r", required=True)
+    set_status_p.add_argument("--by", default="human")
+
+    # correct-fields
+    correct_fields_p = subparsers.add_parser(
+        "correct-fields",
+        help="Correct several fields atomically from a JSON object file (validates the end state)",
+    )
+    correct_fields_p.add_argument("id", type=int)
+    correct_fields_p.add_argument("--changes", required=True, help="JSON file: {field: value, ...}")
+    correct_fields_p.add_argument("--reason", "-r", required=True)
+    correct_fields_p.add_argument("--by", default="human")
+    correct_fields_p.add_argument(
+        "--correction-type", default="refinement",
+        choices=["factual_error", "source_mismatch", "hallucination", "outdated", "refinement"],
+    )
+
+    # add-batch
+    add_batch_p = subparsers.add_parser(
+        "add-batch",
+        help="File findings from a JSON spec in one transaction, checking quotes against local copies",
+    )
+    add_batch_p.add_argument("--spec", required=True, help="JSON list of findings (add_finding fields)")
+    add_batch_p.add_argument("--agent-run-id")
+    add_batch_p.add_argument("--dry-run", action="store_true", help="Validate and roll back")
+    add_batch_p.add_argument("--ids-out", help="Write [{key, id, quote_checks}] here after commit")
+
     # dispute
     dispute_p = subparsers.add_parser("dispute", help="Mark finding as disputed")
     dispute_p.add_argument("id", type=int)
@@ -4336,6 +4619,41 @@ def main():
             print(f"ERROR: {exc}", file=sys.stderr)
             raise SystemExit(2)
         print(f"Verified finding #{args.id}")
+
+    elif args.command == "set-status":
+        try:
+            changed = set_finding_status(args.id, args.status, args.reason, corrected_by=args.by)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"Finding #{args.id} -> {args.status}" if changed else f"Finding #{args.id} already {args.status}")
+
+    elif args.command == "correct-fields":
+        try:
+            changes = json.loads(Path(args.changes).read_text(encoding="utf-8"))
+            effective = correct_finding_fields(
+                args.id, changes, args.reason,
+                correction_type=args.correction_type, corrected_by=args.by,
+            )
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"Corrected finding #{args.id}: {', '.join(sorted(changes))} (confidence {effective})")
+
+    elif args.command == "add-batch":
+        try:
+            spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+            results = add_findings_from_spec(
+                spec, agent_run_id=args.agent_run_id, dry_run=args.dry_run,
+            )
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        ids = [r["id"] for r in results]
+        verb = "Rehearsed (rolled back)" if args.dry_run else "Filed"
+        print(f"{verb} {len(results)} findings: #{min(ids)}-#{max(ids)}")
+        if args.ids_out and not args.dry_run:
+            Path(args.ids_out).write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
 
     elif args.command == "dispute":
         dispute_finding(args.id, reason=args.reason, corrected_by=args.by)

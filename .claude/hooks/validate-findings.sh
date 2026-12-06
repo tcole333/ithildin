@@ -9,6 +9,12 @@
 INPUT=$(cat)
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
+# add-batch files from a JSON spec through add_findings_from_spec, which enforces
+# quotes, claim types, source tokens and confidence caps in Python; skip it here.
+if echo "$COMMAND" | grep -qE "findings_tracker[^ ]*[[:space:]]+add-batch([[:space:]]|$)"; then
+  exit 0
+fi
+
 # Only validate findings_tracker add commands
 if ! echo "$COMMAND" | grep -qE "findings_tracker[^ ]*\s+add\s+"; then
   # Warn if it looks like a findings_tracker add but didn't match the full regex

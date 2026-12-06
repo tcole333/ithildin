@@ -549,6 +549,17 @@ uv run python tools/findings_tracker.py relate 42 43 --type refines \
 uv run python tools/findings_tracker.py relation-delete 42 43 --type refines \
   --reason "Accidental relation to the wrong concurrently created finding" --by analyst
 uv run python tools/findings_tracker.py audit 42 --table findings --json  # Show correction history
+# Undo a mistaken dispute (or clear a stale verification); verified/retracted are not settable here
+uv run python tools/findings_tracker.py set-status 42 unverified --reason "Dispute premise was wrong"
+# Several fields in one audited step; validates only the end state, so a legacy
+# record's unparseable source_datasets can be repaired together with its text
+uv run python tools/findings_tracker.py correct-fields 42 --changes "$WORKDIR/changes.json" \
+  --reason "Repair legacy provenance" --correction-type factual_error
+# Batch filing from a JSON list of add_finding fields; optional per-entry
+# "local_paths" {evidence_ref: saved copy} checks each quote before any write
+uv run python tools/findings_tracker.py add-batch --spec "$WORKDIR/spec.json" --dry-run
+uv run python tools/findings_tracker.py add-batch --spec "$WORKDIR/spec.json" \
+  --agent-run-id my-run --ids-out "$WORKDIR/filed_ids.json"
 ```
 
 ## Analysis Tools
